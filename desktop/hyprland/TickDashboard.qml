@@ -23,6 +23,18 @@ FocusScope {
     readonly property var finished: (state.items || []).filter(i => i.kind === root.kind && i.done && !i.deletedAt && !i.parentId).sort((a,b) => Date.parse(b.updatedAt)-Date.parse(a.updatedAt))
     readonly property int completedSlots: Math.max(0, Math.floor(rows.height / 38) - unfinished.length - 1)
     readonly property var items: unfinished.concat(finished.slice(0, completedSlots))
+    property string completing: ""
+    Timer {
+        id: completion
+        interval: 175
+        property var savedState
+        onTriggered: {
+            root.state = savedState;
+            root.completing = "";
+            savedState = null;
+            if (root.pendingRead) changed.restart();
+        }
+    }
     property bool pendingRead: false
     property int session: 0
     property bool focusPending: false
@@ -32,14 +44,15 @@ FocusScope {
     }
     function refresh() {
         if (!active || !visible) return;
-        if (read.running || write.running) { pendingRead = true; return; }
+        if (read.running || write.running || completion.running) { pendingRead = true; return; }
         pendingRead = false;
         read.session = session;
         read.running = true;
     }
     function mutate(value) {
-        if (!active || !connected || write.running || read.running) return;
+        if (!active || !connected || write.running || completion.running) return;
         value.expectedAccount = root.state._account;
+        write.checkedId = value.action === "toggle" ? value.id : "";
         write.draft = value.action === "add" ? input.text : "";
         write.kind = root.kind;
         write.session = session;
@@ -57,6 +70,9 @@ FocusScope {
             refresh();
             Qt.callLater(focusActiveItem);
         } else {
+            completion.stop();
+            completing = "";
+            completion.savedState = null;
             connected = false;
             searchDelay.stop();
             suggestions = [];
@@ -84,7 +100,8 @@ FocusScope {
         command: [root.executable, "--ipc", JSON.stringify({action:"state"})]
         stdout: StdioCollector { id: reply }
         onExited: code => {
-            if (root.active && session === root.session) {
+            if (write.running || completion.running) root.pendingRead = true;
+            else if (root.active && session === root.session) {
                 try {
                     const data = JSON.parse(reply.text);
                     if (code !== 0 || data.error || !data._account || !Array.isArray(data.items)) throw Error();
@@ -108,6 +125,7 @@ FocusScope {
     Process {
         id: write
         property int session
+        property string checkedId
         property string draft
         property string kind
         stdout: StdioCollector { id: saved }
@@ -117,7 +135,11 @@ FocusScope {
                     const data = JSON.parse(saved.text);
                     if (code !== 0 || data.error || data._account !== root.state._account)
                         throw Error(data.error || "Could not save. Try again.");
-                    if (data.items) root.state = data;
+                    if (checkedId && data.items?.some(i => i.id === checkedId && i.done)) {
+                        completion.savedState = data;
+                        root.completing = checkedId;
+                        completion.restart();
+                    } else if (data.items) root.state = data;
                     if (draft && kind === root.kind && input.text === draft) {
                         input.clear();
                         root.suggestions = [];
@@ -219,7 +241,7 @@ FocusScope {
                             onAccepted:root.addManual()
                             onTextChanged:{root.suggestions=[];root.errorText="";searchDelay.restart();}
                         }
-                        Button {implicitWidth:32;implicitHeight:32;enabled:input.text.trim().length>0&&!write.running;onClicked:root.addManual();Accessible.name:"Add item"
+                        Button {implicitWidth:32;implicitHeight:32;enabled:input.text.trim().length>0&&!write.running&&!completion.running;onClicked:root.addManual();Accessible.name:"Add item"
                             contentItem:StyledText{text:"+";font.pixelSize:22;horizontalAlignment:Text.AlignHCenter;color:Appearance.colors.colPrimary}
                             background:Rectangle{radius:8;color:parent.down?Appearance.colors.colLayer2:"transparent"}
                         }
@@ -242,18 +264,28 @@ FocusScope {
                     delegate:Item {
                         id:row;required property var modelData;required property int index
                         readonly property bool firstDone: modelData.done && (index===0||!root.items[index-1].done)
-                        width:ListView.view.width;height:firstDone?66:38
+                        readonly property bool checking: root.completing === modelData.id
+                        width: ListView.view.width
+                        height: checking ? 0 : firstDone ? 66 : 38
+                        clip: true
+                        Behavior on height {
+                            enabled: row.checking
+                            SequentialAnimation { PauseAnimation { duration: 80 } NumberAnimation { duration: 95; easing.type: Easing.OutCubic } }
+                        }
                         StyledText {visible:row.firstDone;text:root.kind==="todo"?"Completed":"Watched";font.pixelSize:12;color:Appearance.colors.colSubtext;anchors.top:parent.top;anchors.topMargin:10}
                         RowLayout {
                             anchors.left:parent.left;anchors.right:parent.right;anchors.bottom:parent.bottom;height:38;spacing:8
                             Button {
-                                implicitWidth:28;implicitHeight:34;enabled:!write.running
+                                implicitWidth:28;implicitHeight:34;enabled:!write.running && !completion.running
                                 Accessible.name:(row.modelData.done?"Mark unfinished ":"Complete ")+row.modelData.title
                                 onClicked:root.mutate({action:"toggle",kind:root.kind,id:row.modelData.id})
                                 background:Item{}
-                                contentItem:Item {Rectangle {anchors.centerIn:parent;width:15;height:15;radius:4;border.width:1;border.color:row.modelData.done?Appearance.colors.colSubtext:Appearance.colors.colOutline;color:row.modelData.done?Appearance.colors.colLayer2:"transparent";StyledText{anchors.centerIn:parent;text:row.modelData.done?"✓":"";font.pixelSize:12;color:Appearance.colors.colSubtext}}}
+                                contentItem:Item {Rectangle {anchors.centerIn:parent;width:15;height:15;radius:4;border.width:1;border.color:row.modelData.done?Appearance.colors.colSubtext:Appearance.colors.colOutline;color:row.modelData.done?Appearance.colors.colLayer2:"transparent";StyledText{anchors.centerIn:parent;text:row.modelData.done || row.checking ? "✓" : ""
+                                    scale: row.checking ? 1.3 : 1
+                                    Behavior on scale { NumberAnimation { duration: 70 } }
+                                    font.pixelSize:12;color:row.checking ? Appearance.colors.colPrimary : Appearance.colors.colSubtext}}}
                             }
-                            StyledText {Layout.fillWidth:true;text:row.modelData.title;textFormat:Text.PlainText;elide:Text.ElideRight;font.pixelSize:13;font.strikeout:row.modelData.done;color:row.modelData.done?Appearance.colors.colSubtext:Appearance.colors.colOnLayer1}
+                            StyledText {Layout.fillWidth:true;text:row.modelData.title;textFormat:Text.PlainText;elide:Text.ElideRight;font.pixelSize:13;font.strikeout:row.modelData.done || row.checking;color:row.modelData.done?Appearance.colors.colSubtext:Appearance.colors.colOnLayer1}
                         }
                     }
                     StyledText {anchors.centerIn:parent;visible:root.items.length===0;text:root.kind==="todo"?"No tasks yet":"Your watchlist is empty";font.pixelSize:12;color:Appearance.colors.colSubtext}
