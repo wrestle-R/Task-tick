@@ -39,6 +39,40 @@ class Lifecycle(unittest.TestCase):
    self.assertFalse((content.parent/'TickDashboard.qml').exists())
    self.assertFalse((root/'.local/share/icons/hicolor/512x512/apps/task-tick.png').exists())
    self.assertFalse((root/'.local/share/applications/com.tickanddone.desktop.desktop').exists())
+ def test_sidebar_package_can_take_ownership_without_reviving_the_old_dashboard(self):
+  with tempfile.TemporaryDirectory() as folder:
+   root=Path(folder);config,content,binary=self.setup_tree(root)
+   self.run_installer(root,config,binary)
+   scoped="TickDashboard { active: GlobalStates.sidebarLeftOpen && swipeView.currentIndex === 0 }\n"
+   content.write_text(scoped)
+   manifest=root/'.state/tick-and-done/integration/manifest.json'
+   data=json.loads(manifest.read_text())
+   panel=content.parent/'TickDashboard.qml'
+   data['artifacts'][str(panel)]['installed']['sha256']='99704582f17097d92306d48e4e82a85e54bbe8d0ebc3b2b54cdcf76211959f39'
+   manifest.write_text(json.dumps(data))
+   original=panel.read_bytes()
+   panel.write_text('user edits')
+   with self.assertRaises(RuntimeError):self.run_installer(root,config,binary)
+   self.assertEqual(panel.read_text(),'user edits')
+   panel.write_bytes(original)
+   self.run_installer(root,config,binary)
+   self.run_installer(root,config,binary,uninstall=True)
+   self.assertEqual(content.read_text(),scoped)
+   self.assertEqual(panel.read_bytes(),original)
+
+ def test_legacy_receipt_refuses_shell_panel_before_adoption(self):
+  with tempfile.TemporaryDirectory() as folder:
+   root=Path(folder);config,content,binary=self.setup_tree(root)
+   self.run_installer(root,config,binary)
+   content.write_text("TickDashboard { active: GlobalStates.sidebarLeftOpen && swipeView.currentIndex === 0 }\n")
+   manifest=root/'.state/tick-and-done/integration/manifest.json'
+   manifest.write_text(json.dumps({'backups':json.loads(manifest.read_text())['backups']}))
+   paths=[manifest,content,content.parent/'TickDashboard.qml',config/'hypr/custom/keybinds.lua']
+   before=[p.read_bytes() for p in paths]
+   with self.assertRaisesRegex(RuntimeError,'predates the shell-owned panel'):
+    self.run_installer(root,config,binary,adopt=True)
+   self.assertEqual([p.read_bytes() for p in paths],before)
+
  def test_brand_upgrade_adds_icon_and_restores_previous_launcher(self):
   with tempfile.TemporaryDirectory() as folder:
    root=Path(folder);config,content,binary=self.setup_tree(root)

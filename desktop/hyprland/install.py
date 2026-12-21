@@ -64,13 +64,27 @@ def adopt_legacy(manifest,content,keys,execs,binpath,lib,sidebar,applications,bi
  if previous_binary.is_file():artifacts[str(binpath)]['before']={'kind':'file','sha256':hashlib.sha256(previous_binary.read_bytes()).hexdigest(),'backup':str(previous_binary)}
  return {**manifest,'version':3,'changes':changes,'artifacts':artifacts}
 
+def sidebar_owns_panel(content):
+ # The two-tab shell owns its Task-tick component, including on uninstall.
+ # Never claim an unfamiliar local panel or restore a reference to a retired one.
+ scoped='TickDashboard { active: GlobalStates.sidebarLeftOpen && swipeView.currentIndex === 0 }'
+ if not content.is_file() or scoped not in content.read_text():return False
+ if describe(content.with_name('TickDashboard.qml'))!=describe(BASE/'TickDashboard.qml'):
+  raise RuntimeError('The sidebar panel differs. Apply the matching sidebar package first.')
+ return True
+
 def main():
  p=argparse.ArgumentParser();p.add_argument('--binary',type=Path,required=True);p.add_argument('--uninstall',action='store_true');p.add_argument('--adopt-legacy',action='store_true',help='Confirm verified legacy artifacts belong to this integration');args=p.parse_args()
  config=Path(os.environ.get('XDG_CONFIG_HOME',str(HOME/'.config')));state=Path(os.environ.get('XDG_STATE_HOME',str(HOME/'.local/state')))/'tick-and-done/integration';lib=HOME/'.local/lib/tick-and-done';binpath=HOME/'.local/bin/tick-and-done';sidebar=config/'quickshell/ii/modules/ii/sidebarLeft';content=sidebar/'SidebarLeftContent.qml';keys=config/'hypr/custom/keybinds.lua';execs=config/'hypr/custom/execs.lua'
+ shell_owned=sidebar_owns_panel(content)
+ panel=sidebar/'TickDashboard.qml'
  if args.uninstall:
   manifest=json.loads((state/'manifest.json').read_text())
   if 'changes' not in manifest:
    raise RuntimeError('Legacy integration backup has no installed snapshot. Preserve current files and review the original backups before uninstalling.')
+  if shell_owned:
+   manifest['changes'].pop(str(content),None)
+   manifest.get('artifacts',{}).pop(str(panel),None)
   restored={target:restore_changes(Path(target).read_text(),change['before'],change['installed']) for target,change in manifest['changes'].items()}
   artifacts=manifest.get('artifacts',{})
   if not artifacts:raise RuntimeError('Artifact snapshots missing; review legacy backups before uninstalling.')
@@ -83,14 +97,15 @@ def main():
   (state/'manifest.json').unlink()
   print('Restored backed-up integration files. Other app data is unchanged.');return
  binary=args.binary.resolve();assert binary.is_file(),'Build the desktop binary first';assert content.is_file() and keys.is_file() and execs.is_file(),'Supported Quickshell/Hyprland config not found'
- original=content.read_text();assert 'SidebarDashboard {}' in original or 'TickDashboard {}' in original,'Dashboard integration point changed; inspect before installing'
+ original=content.read_text();assert shell_owned or 'SidebarDashboard {}' in original or 'TickDashboard {}' in original,'Dashboard integration point changed; inspect before installing'
  previous=json.loads((state/'manifest.json').read_text()) if (state/'manifest.json').exists() else {}
  if previous and 'changes' not in previous and args.adopt_legacy:
+  if shell_owned:raise RuntimeError('Legacy receipt predates the shell-owned panel. Keep the sidebar installation and review the original backups before adoption.')
   previous=adopt_legacy(previous,content,keys,execs,binpath,lib,sidebar,HOME/'.local/share/applications',binary)
  stamp=datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f');backups={};state.mkdir(parents=True,exist_ok=True,mode=0o700);os.chmod(state,0o700);backupdir=state/stamp;backupdir.mkdir(mode=0o700)
  for target in [content,keys,execs]:
   backup=backupdir/target.name;shutil.copy2(target,backup);backups[str(target)]=str(backup)
- originals={str(target):target.read_text() for target in [content,keys,execs]}
+ originals={str(target):target.read_text() for target in [content,keys,execs] if target!=content or not shell_owned}
  baselines={}
  for target,before in originals.items():
   prior=previous.get('changes',{}).get(target)
@@ -100,6 +115,7 @@ def main():
  applications=HOME/'.local/share/applications'
  iconpath=HOME/'.local/share/icons/hicolor/512x512/apps/task-tick.png'
  artifact_paths=[binpath,lib/'spotify.py',sidebar/'TickDashboard.qml',applications/'com.tickanddone.desktop.desktop',iconpath]
+ if shell_owned:artifact_paths.remove(panel)
  artifact_baselines={}
  for index,target in enumerate(artifact_paths):
   prior=previous.get('artifacts',{}).get(str(target))
@@ -111,8 +127,10 @@ def main():
  lib.mkdir(parents=True,exist_ok=True);binpath.parent.mkdir(parents=True,exist_ok=True);iconpath.parent.mkdir(parents=True,exist_ok=True)
  if binpath.exists() and (not binpath.is_symlink() or binpath.resolve()!=binary):shutil.copy2(binpath,backupdir/'previous-tick-and-done')
  if binpath.exists() or binpath.is_symlink():binpath.unlink()
- binpath.symlink_to(binary);shutil.copy2(BASE/'spotify.py',lib/'spotify.py');shutil.copy2(BASE/'TickDashboard.qml',sidebar/'TickDashboard.qml');shutil.copy2(BASE.parent/'src-tauri/icons/icon.png',iconpath)
- content.write_text(original.replace('SidebarDashboard {}','TickDashboard {}'))
+ binpath.symlink_to(binary);shutil.copy2(BASE/'spotify.py',lib/'spotify.py');shutil.copy2(BASE.parent/'src-tauri/icons/icon.png',iconpath)
+ if not shell_owned:
+  shutil.copy2(BASE/'TickDashboard.qml',panel)
+  content.write_text(original.replace('SidebarDashboard {}','TickDashboard {}'))
  helper=str(lib/'spotify.py')
  keys.write_text(block(keys.read_text(),f'hl.unbind("SUPER + Space")\nhl.bind("SUPER + Space", hl.dsp.exec_cmd(\'python3 "{helper}" toggle\'), {{description="Spotify: play/pause with quiet startup"}})'))
  execs.write_text(block(execs.read_text(),f'hl.on("hyprland.start", function ()\n    hl.exec_cmd(\'"{binpath}" --background\')\n    hl.exec_cmd(\'python3 "{helper}" watch\')\nend)'))

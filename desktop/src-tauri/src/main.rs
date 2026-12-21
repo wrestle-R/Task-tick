@@ -443,6 +443,8 @@ fn ipc(store: &Store, request: Value) -> Result<Value, String> {
         .push(mutation);
     state["outbox"].as_array_mut().unwrap().extend(extra);
     save(&db, &account, &state)?;
+    // save() increments the version under this same account and DB lock.
+    state["_version"] = json!(state["_version"].as_u64().unwrap_or(0) + 1);
     state["_account"] = json!(account);
     Ok(state)
 }
@@ -458,7 +460,20 @@ fn sidebar_changed() {
     let _ = std::fs::write(path, b"changed");
 }
 
+// Keep one idle connection per visible sidebar. The kernel closes it even on
+// abrupt exit. No heartbeat, polling thread or task data is needed.
+fn watch_lifetime(watches: &mut Vec<UnixStream>, stream: UnixStream) {
+    use std::io::{ErrorKind, Read};
+    watches.retain_mut(|peer| {
+        matches!(peer.read(&mut [0]), Err(e) if e.kind() == ErrorKind::WouldBlock)
+    });
+    if watches.len() < 8 && stream.set_nonblocking(true).is_ok() {
+        watches.push(stream);
+    }
+}
+
 fn serve_sidebar(listener: UnixListener, handle: tauri::AppHandle) {
+    let mut watches = Vec::new();
     // A slow search must not stall the list, and the queue bounds concurrent lookups.
     let (search_tx, search_rx) = std::sync::mpsc::sync_channel::<(UnixStream, Value)>(1);
     let search_handle = handle.clone();
@@ -478,6 +493,10 @@ fn serve_sidebar(listener: UnixListener, handle: tauri::AppHandle) {
             .map_err(|_| "Invalid request".to_string())
             .and_then(|_| serde_json::from_str::<Value>(&line).map_err(|_| "Invalid request".to_string()));
         let mut stream = reader.into_inner();
+        if request.as_ref().is_ok_and(|request| request["action"] == "watch") {
+            watch_lifetime(&mut watches, stream);
+            continue;
+        }
         if request.as_ref().is_ok_and(|request| request["action"] == "search") {
             if let Err(std::sync::mpsc::TrySendError::Full((mut stream, _)) |
                 std::sync::mpsc::TrySendError::Disconnected((mut stream, _))) =
@@ -488,9 +507,14 @@ fn serve_sidebar(listener: UnixListener, handle: tauri::AppHandle) {
             continue;
         }
         let changed = request.as_ref().is_ok_and(|request| matches!(request["action"].as_str(), Some("add" | "toggle")));
-        let result = request.and_then(|request| ipc(&handle.state::<Store>(), request));
+        let mut result = request.and_then(|request| ipc(&handle.state::<Store>(), request));
+        // Sidebar mutations return the committed state directly. Only desktop
+        // changes need to wake the sidebar via its file watcher.
+        if let Ok(state) = &mut result {
+            state["_liveness"] = json!(true);
+            state["_watch"] = json!(socket_path().with_extension("changed").is_file());
+        }
         if changed && result.is_ok() {
-            sidebar_changed();
             if let Some(window) = handle.get_webview_window("main") {
                 let _ = window.eval("window.dispatchEvent(new Event('tick-native-change'))");
             }
@@ -555,6 +579,37 @@ mod tests {
             notification: Mutex::new(None),
             search_session: Mutex::new(None),
         }
+    }
+    #[test]
+    fn sidebar_watches_are_bounded_and_disconnect_on_exit() {
+        use std::io::Read;
+        let mut watches = Vec::new();
+        let mut peers = Vec::new();
+        for _ in 0..12 {
+            let (watch, peer) = UnixStream::pair().unwrap();
+            watch_lifetime(&mut watches, watch);
+            peers.push(peer);
+        }
+        assert_eq!(watches.len(), 8);
+        peers.clear();
+        let (watch, mut peer) = UnixStream::pair().unwrap();
+        watch_lifetime(&mut watches, watch);
+        assert_eq!(watches.len(), 1);
+        drop(watches);
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+    #[test]
+    fn sidebar_receipt_matches_committed_version_over_socket() {
+        let store = store();
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        let response = ipc(&store, json!({"action":"add","expectedAccount":"account-a",
+                                         "kind":"todo","title":"Plan a walk"}));
+        write_ipc_response(&mut sender, response);
+        let mut line = String::new();
+        BufReader::new(receiver).read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["_version"], 1);
+        assert_eq!(reply, ipc(&store, json!({"action":"state"})).unwrap());
     }
     #[test]
     fn stale_storage_reads_and_writes_are_rejected() {
