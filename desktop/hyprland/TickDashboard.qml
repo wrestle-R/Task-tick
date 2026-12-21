@@ -23,23 +23,77 @@ FocusScope {
     readonly property var finished: (state.items || []).filter(i => i.kind === root.kind && i.done && !i.deletedAt && !i.parentId).sort((a,b) => Date.parse(b.updatedAt)-Date.parse(a.updatedAt))
     readonly property int completedSlots: Math.max(0, Math.floor(rows.height / 38) - unfinished.length - 1)
     readonly property var items: unfinished.concat(finished.slice(0, completedSlots))
-    function focusActiveItem() { if (connected) input.forceActiveFocus();  }
-    function refresh() { if (!read.running) { read.command = [executable, "--ipc", JSON.stringify({action:"state"})]; read.running = true; } }
+    property bool pendingRead: false
+    property int session: 0
+    property bool focusPending: false
+    function focusActiveItem() {
+        focusPending = !connected;
+        if (active && visible && connected) input.forceActiveFocus();
+    }
+    function refresh() {
+        if (!active || !visible) return;
+        if (read.running || write.running) { pendingRead = true; return; }
+        pendingRead = false;
+        read.session = session;
+        read.running = true;
+    }
     function mutate(value) { if (write.running) return; value.expectedAccount = root.state._account; write.command = [executable, "--ipc", JSON.stringify(value)]; write.running = true; }
     function addManual() { if(input.text.trim() && !write.running){mutate({action:"add",kind:kind,title:input.text.trim()});input.text="";suggestions=[];} }
     onKindChanged: {input.text=""; suggestions=[];errorText="";}
-    onActiveChanged: { if (active) { kind = "todo"; refresh(); Qt.callLater(focusActiveItem); } }
-    Component.onCompleted: refresh()
-    Timer { interval: 1500; repeat: true; running: root.active; onTriggered: root.refresh() }
+    onActiveChanged: {
+        session++;
+        if (active) {
+            kind = "todo";
+            refresh();
+            Qt.callLater(focusActiveItem);
+        } else {
+            connected = false;
+            searchDelay.stop();
+            suggestions = [];
+        }
+    }
+    Component.onCompleted: if (active) refresh()
+    FileView {
+        id: marker
+        path: root.active ? Quickshell.env("XDG_RUNTIME_DIR") + "/tick-and-done.changed" : ""
+        watchChanges: root.active
+        onFileChanged: changed.restart()
+    }
+    Timer { id: changed; interval: 60; onTriggered: root.refresh() }
+    // Reconcile missed events and support older desktop versions.
+    Timer { interval: root.connected ? 10000 : 3500; repeat: true; running: root.active && root.visible; onTriggered: root.refresh() }
     Timer { id: searchDelay; interval: 350; onTriggered: {
-        if (!root.connected || root.kind !== "movie" || input.text.trim().length < 2 || search.running) return;
+        if (!root.active || !root.connected || root.kind !== "movie" || input.text.trim().length < 2 || search.running) return;
         root.searchedText=input.text.trim();
         root.searchedAccount=root.state._account;
         search.command=[root.executable,"--ipc",JSON.stringify({action:"search",query:root.searchedText,expectedAccount:root.searchedAccount})];search.running=true;
     } }
     Process {
         id: read
-        stdout: StdioCollector { onStreamFinished: { try { const data=JSON.parse(text);root.connected=!data.error;if(root.connected){if(root.state._account!==data._account){root.suggestions=[];input.text="";}root.state=data;} } catch(e) {root.connected=false;} } }
+        property int session: 0
+        command: [root.executable, "--ipc", JSON.stringify({action:"state"})]
+        stdout: StdioCollector { id: reply }
+        onExited: code => {
+            if (root.active && session === root.session) {
+                try {
+                    const data = JSON.parse(reply.text);
+                    if (code !== 0 || data.error || !data._account || !Array.isArray(data.items)) throw Error();
+                    if (root.state._account !== data._account) {
+                        root.suggestions = [];
+                        input.text = "";
+                        root.errorText = "";
+                    }
+                    if (!root.connected || data._account !== root.state._account || data._version === undefined || data._version !== root.state._version)
+                        root.state = data;
+                    root.connected = true;
+                    if (root.focusPending) Qt.callLater(root.focusActiveItem);
+                } catch (e) {
+                    root.connected = false;
+                    root.suggestions = [];
+                }
+            }
+            if (root.pendingRead) changed.restart();
+        }
     }
     Process {
         id: write
@@ -50,7 +104,7 @@ FocusScope {
         id: search
         stdout: StdioCollector {
             onStreamFinished: {
-                if (!root.connected || root.kind !== "movie" || input.text.trim() !== root.searchedText ||
+                if (!root.active || !root.connected || root.kind !== "movie" || input.text.trim() !== root.searchedText ||
                     root.searchedAccount !== root.state._account) return;
                 try {
                     const data = JSON.parse(text);
