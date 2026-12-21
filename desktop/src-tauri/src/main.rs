@@ -56,7 +56,9 @@ fn read_active(store: &Store, account: &str) -> Result<Value, String> {
 }
 #[tauri::command]
 fn save_state(account: String, value: Value, store: State<Store>) -> Result<(), String> {
-    write_active(&store, &account, value)
+    write_active(&store, &account, value)?;
+    sidebar_changed();
+    Ok(())
 }
 fn write_active(store: &Store, account: &str, value: Value) -> Result<(), String> {
     let active = store.active.lock().map_err(|e| e.to_string())?;
@@ -137,7 +139,10 @@ fn change_account(
 }
 #[tauri::command]
 fn activate_account(account: Option<String>, store: State<Store>) -> Result<(), String> {
-    change_account(&store, account, &DbusNotifications)
+    let result = change_account(&store, account, &DbusNotifications);
+    // A failed transition may also have cleared the active account.
+    sidebar_changed();
+    result
 }
 #[tauri::command]
 fn set_search_session(
@@ -446,6 +451,13 @@ fn write_ipc_response(stream: &mut UnixStream, result: Result<Value, String>) {
     let _ = writeln!(stream, "{}", response);
 }
 
+// The sidebar reads authoritative state over the existing private socket.
+// The marker contains no account ID, title or other user data.
+fn sidebar_changed() {
+    let path = socket_path().with_extension("changed");
+    let _ = std::fs::write(path, b"changed");
+}
+
 fn serve_sidebar(listener: UnixListener, handle: tauri::AppHandle) {
     // A slow search must not stall the list, and the queue bounds concurrent lookups.
     let (search_tx, search_rx) = std::sync::mpsc::sync_channel::<(UnixStream, Value)>(1);
@@ -478,6 +490,7 @@ fn serve_sidebar(listener: UnixListener, handle: tauri::AppHandle) {
         let changed = request.as_ref().is_ok_and(|request| matches!(request["action"].as_str(), Some("add" | "toggle")));
         let result = request.and_then(|request| ipc(&handle.state::<Store>(), request));
         if changed && result.is_ok() {
+            sidebar_changed();
             if let Some(window) = handle.get_webview_window("main") {
                 let _ = window.eval("window.dispatchEvent(new Event('tick-native-change'))");
             }
@@ -521,6 +534,7 @@ fn main() {
   let show=MenuItem::with_id(app,"show","Open Task-tick",true,None::<&str>)?;let quit=MenuItem::with_id(app,"quit","Quit",true,None::<&str>)?;let menu=Menu::with_items(app,&[&show,&quit])?;
   TrayIconBuilder::with_id("tick-and-done").icon(tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))?).tooltip("Task-tick").menu(&menu).on_menu_event(|app,event|{if event.id.as_ref()=="quit"{app.exit(0)}else if let Some(w)=app.get_webview_window("main"){w.show().ok();w.set_focus().ok();}}).build(app)?;
   let path=socket_path();if path.exists(){std::fs::remove_file(&path)?}let listener=UnixListener::bind(&path)?;std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o600))?;let handle=app.handle().clone();
+  sidebar_changed();
   let reminders=app.handle().clone();std::thread::spawn(move||loop{std::thread::sleep(std::time::Duration::from_secs(30));let _=notify_due(&reminders.state::<Store>());});
   std::thread::spawn(move || serve_sidebar(listener, handle));
   Ok(())
