@@ -154,20 +154,42 @@ FocusScope {
         }
     }
     Process { id: playback; command:["python3",Quickshell.env("HOME")+"/.local/lib/tick-and-done/spotify.py","toggle"] }
-    StyledText { anchors.centerIn: parent; visible: !root.connected; text: "Open Task-tick and sign in to connect your lists."; wrapMode: Text.Wrap; width: parent.width - 40; horizontalAlignment: Text.AlignHCenter; color: Appearance.colors.colSubtext }
+
     ColumnLayout {
-        anchors.fill: parent; anchors.margins: 14; spacing: 12; visible: root.connected
+        anchors.fill: parent; anchors.margins: 14; spacing: 12
         HyprTrackSummary { Layout.fillWidth: true; Layout.maximumHeight: implicitHeight; active: root.active && root.visible }
         Rectangle {
             Layout.fillWidth: true; Layout.fillHeight: true; radius: 18
             color: Appearance.colors.colLayer1
             border.width: 1; border.color: Appearance.colors.colLayer0Border
             ColumnLayout {
+                anchors.centerIn: parent
+                width: parent.width - 44
+                visible: !root.connected
+                spacing: 10
+                StyledText { Layout.alignment: Qt.AlignHCenter; text: "Task-tick"; font.weight: Font.DemiBold }
+                StyledText {
+                    Layout.fillWidth: true
+                    text: "Open Task-tick and sign in to connect your lists."
+                    wrapMode: Text.Wrap
+                    horizontalAlignment: Text.AlignHCenter
+                    color: Appearance.colors.colSubtext
+                }
+                RippleButton {
+                    Layout.alignment: Qt.AlignHCenter
+                    implicitWidth: 148; implicitHeight: 36
+                    Accessible.name: "Open Task-tick"
+                    onClicked: Quickshell.execDetached([root.executable])
+                    contentItem: StyledText { text: "Open Task-tick"; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter; color: Appearance.colors.colPrimary }
+                }
+            }
+            ColumnLayout {
+                visible: root.connected
                 anchors.fill:parent;anchors.margins:14;spacing:10
                 RowLayout {
                     Layout.fillWidth:true
                     StyledText {text:"Task-tick";font.pixelSize:15;font.weight:Font.DemiBold;Layout.fillWidth:true}
-                    StyledText {text:root.unfinished.length+" left";font.pixelSize:11;color:Appearance.colors.colSubtext}
+                    StyledText {text:root.unfinished.length+" left";font.pixelSize:12;color:Appearance.colors.colSubtext}
                 }
                 Rectangle {
                     Layout.fillWidth:true;implicitHeight:38;radius:10;color:Appearance.colors.colLayer0
@@ -189,7 +211,7 @@ FocusScope {
                     border.width:input.activeFocus?1:0;border.color:Appearance.colors.colPrimary
                     RowLayout {anchors.fill:parent;anchors.leftMargin:12;anchors.rightMargin:5;spacing:4
                         TextField {
-                            id:input;Layout.fillWidth:true;Layout.fillHeight:true;maximumLength:500;font.pixelSize:12;color:Appearance.colors.colOnLayer1
+                            id:input;Layout.fillWidth:true;Layout.fillHeight:true;maximumLength:500;font.pixelSize:14;color:Appearance.colors.colOnLayer1
                             placeholderText:root.kind==="todo"?"Add a thought…":"Find a film or TV title…";placeholderTextColor:Appearance.colors.colSubtext
                             background:Item{}
                             padding:0
@@ -221,7 +243,7 @@ FocusScope {
                         id:row;required property var modelData;required property int index
                         readonly property bool firstDone: modelData.done && (index===0||!root.items[index-1].done)
                         width:ListView.view.width;height:firstDone?66:38
-                        StyledText {visible:row.firstDone;text:root.kind==="todo"?"Completed":"Watched";font.pixelSize:10;color:Appearance.colors.colSubtext;anchors.top:parent.top;anchors.topMargin:10}
+                        StyledText {visible:row.firstDone;text:root.kind==="todo"?"Completed":"Watched";font.pixelSize:12;color:Appearance.colors.colSubtext;anchors.top:parent.top;anchors.topMargin:10}
                         RowLayout {
                             anchors.left:parent.left;anchors.right:parent.right;anchors.bottom:parent.bottom;height:38;spacing:8
                             Button {
@@ -229,16 +251,16 @@ FocusScope {
                                 Accessible.name:(row.modelData.done?"Mark unfinished ":"Complete ")+row.modelData.title
                                 onClicked:root.mutate({action:"toggle",kind:root.kind,id:row.modelData.id})
                                 background:Item{}
-                                contentItem:Item {Rectangle {anchors.centerIn:parent;width:15;height:15;radius:4;border.width:1;border.color:row.modelData.done?Appearance.colors.colSubtext:Appearance.colors.colOutline;color:row.modelData.done?Appearance.colors.colLayer2:"transparent";StyledText{anchors.centerIn:parent;text:row.modelData.done?"✓":"";font.pixelSize:11;color:Appearance.colors.colSubtext}}}
+                                contentItem:Item {Rectangle {anchors.centerIn:parent;width:15;height:15;radius:4;border.width:1;border.color:row.modelData.done?Appearance.colors.colSubtext:Appearance.colors.colOutline;color:row.modelData.done?Appearance.colors.colLayer2:"transparent";StyledText{anchors.centerIn:parent;text:row.modelData.done?"✓":"";font.pixelSize:12;color:Appearance.colors.colSubtext}}}
                             }
                             StyledText {Layout.fillWidth:true;text:row.modelData.title;textFormat:Text.PlainText;elide:Text.ElideRight;font.pixelSize:13;font.strikeout:row.modelData.done;color:row.modelData.done?Appearance.colors.colSubtext:Appearance.colors.colOnLayer1}
                         }
                     }
-                    StyledText {anchors.centerIn:parent;visible:root.items.length===0;text:"A little breathing room.";font.pixelSize:12;color:Appearance.colors.colSubtext}
+                    StyledText {anchors.centerIn:parent;visible:root.items.length===0;text:root.kind==="todo"?"No tasks yet":"Your watchlist is empty";font.pixelSize:12;color:Appearance.colors.colSubtext}
                 }
-                StyledText {visible:root.finished.length>root.completedSlots;text:(root.finished.length-Math.min(root.finished.length,root.completedSlots))+" more completed in the app";font.pixelSize:10;color:Appearance.colors.colSubtext}
-                StyledText {visible:root.errorText!=="";text:root.errorText;wrapMode:Text.Wrap;Layout.fillWidth:true;color:Appearance.colors.colSubtext;font.pixelSize:11}
-                StyledText {text:(root.state.outbox||[]).length?`${root.state.outbox.length} waiting to sync`:"Saved on this device";color:Appearance.colors.colSubtext;font.pixelSize:10}
+                StyledText {visible:root.finished.length>root.completedSlots;text:(root.finished.length-Math.min(root.finished.length,root.completedSlots))+" more completed in the app";font.pixelSize:12;color:Appearance.colors.colSubtext}
+                StyledText {visible:root.errorText!=="";text:root.errorText;wrapMode:Text.Wrap;Layout.fillWidth:true;color:Appearance.colors.colSubtext;font.pixelSize:12}
+                StyledText {text:(root.state.outbox||[]).length?`${root.state.outbox.length} waiting to sync`:"Saved on this device";color:Appearance.colors.colSubtext;font.pixelSize:12}
             }
         }
     }
