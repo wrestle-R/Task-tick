@@ -37,8 +37,18 @@ FocusScope {
         read.session = session;
         read.running = true;
     }
-    function mutate(value) { if (write.running) return; value.expectedAccount = root.state._account; write.command = [executable, "--ipc", JSON.stringify(value)]; write.running = true; }
-    function addManual() { if(input.text.trim() && !write.running){mutate({action:"add",kind:kind,title:input.text.trim()});input.text="";suggestions=[];} }
+    function mutate(value) {
+        if (!active || !connected || write.running || read.running) return;
+        value.expectedAccount = root.state._account;
+        write.draft = value.action === "add" ? input.text : "";
+        write.kind = root.kind;
+        write.session = session;
+        write.command = [executable, "--ipc", JSON.stringify(value)];
+        write.running = true;
+    }
+    function addManual() {
+        if (input.text.trim()) mutate({action:"add", kind, title:input.text.trim()});
+    }
     onKindChanged: {input.text=""; suggestions=[];errorText="";}
     onActiveChanged: {
         session++;
@@ -97,8 +107,30 @@ FocusScope {
     }
     Process {
         id: write
-        stdout: StdioCollector { onStreamFinished: {try {const data=JSON.parse(text);if(data.error)root.errorText=data.error;else{if(data.items)root.state=data;root.errorText=data.existingId?"Already on your watchlist.":"";}}catch(e){root.errorText="Could not save. Try again.";} } }
-        onExited: root.refresh()
+        property int session
+        property string draft
+        property string kind
+        stdout: StdioCollector { id: saved }
+        onExited: code => {
+            if (root.active && session === root.session) {
+                try {
+                    const data = JSON.parse(saved.text);
+                    if (code !== 0 || data.error || data._account !== root.state._account)
+                        throw Error(data.error || "Could not save. Try again.");
+                    if (data.items) root.state = data;
+                    if (draft && kind === root.kind && input.text === draft) {
+                        input.clear();
+                        root.suggestions = [];
+                        input.forceActiveFocus();
+                    }
+                    root.errorText = data.existingId ? "Already on your watchlist." : "";
+                } catch (e) {
+                    root.errorText = e.message;
+                    root.pendingRead = true;
+                }
+            }
+            if (root.pendingRead) changed.restart();
+        }
     }
     Process {
         id: search
@@ -144,7 +176,7 @@ FocusScope {
                             delegate: Button {
                                 required property var modelData
                                 Layout.fillWidth:true;Layout.fillHeight:true
-                                onClicked:root.kind=modelData.kind
+                                onClicked:{root.kind=modelData.kind; input.forceActiveFocus()}
                                 Accessible.name:modelData.title
                                 contentItem:StyledText{text:modelData.title;horizontalAlignment:Text.AlignHCenter;font.pixelSize:12;font.weight:root.kind===modelData.kind?Font.DemiBold:Font.Normal;color:root.kind===modelData.kind?Appearance.colors.colOnLayer1:Appearance.colors.colSubtext}
                                 background:Rectangle{radius:8;color:root.kind===parent.modelData.kind?Appearance.colors.colLayer2:"transparent";border.width:root.kind===parent.modelData.kind?1:0;border.color:Appearance.colors.colLayer0Border}
@@ -176,7 +208,7 @@ FocusScope {
                     Repeater {model:root.suggestions
                         delegate:Button {
                             required property var modelData;Layout.fillWidth:true;implicitHeight:40
-                            onClicked:{root.mutate({action:"add",kind:"movie",title:modelData.title||modelData.name,tmdbId:modelData.id,mediaType:modelData.media_type,poster:modelData.poster_path});input.text="";root.suggestions=[];}
+                            onClicked:{root.mutate({action:"add",kind:"movie",title:modelData.title||modelData.name,tmdbId:modelData.id,mediaType:modelData.media_type,poster:modelData.poster_path});}
                             contentItem:StyledText{text:(modelData.title||modelData.name)+" · "+(modelData.media_type==="tv"?"TV":"Film");font.pixelSize:12;elide:Text.ElideRight}
                             background:Rectangle{radius:7;color:parent.hovered?Appearance.colors.colLayer2:"transparent"}
                         }
