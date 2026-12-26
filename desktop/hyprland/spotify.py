@@ -26,7 +26,12 @@ def remember(state):
  STATE.mkdir(parents=True,exist_ok=True,mode=0o700)
  value={k:state.get(k) for k in ['uri','position_ms','duration_ms','volume','shuffle','repeat','sequence']}
  target=STATE/'last-track.json';temp=STATE/f'.last-track-{os.getpid()}.tmp'
- with open(temp,'w',opener=lambda p,f:os.open(p,f,0o600)) as f:json.dump(value,f)
+ payload=json.dumps(value)
+ if state.get('status')=='paused':
+  try:
+   if target.stat().st_size==len(payload) and target.read_bytes()==payload.encode():return
+  except OSError:pass
+ with open(temp,'w',opener=lambda p,f:os.open(p,f,0o600)) as f:f.write(payload)
  os.replace(temp,target)
 def toggle():
  STATE.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -69,18 +74,54 @@ def toggle():
   else:request('toggle_pause')
   confirmed=request('state');remember(confirmed);return confirmed
 
-def watch():
- with (RUNTIME/'tick-spotify-watch.lock').open('w') as lock:
-  try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-  except BlockingIOError:return
-  while True:
-   try:remember(request('state',timeout=2))
-   except (OSError,ValueError,RuntimeError):pass
-   time.sleep(3)
+WATCH_UNIT = 'tick-and-done-spotify'
+
+def arm_watch():
+    """Let the user manager wait for the socket without a resident Python process."""
+    try:
+        if subprocess.run(['systemctl', '--user', 'is-active', '--quiet', WATCH_UNIT + '.path'],
+                          timeout=3).returncode == 0:
+            return True
+        command = [
+            'systemd-run', '--user', '--quiet', '--unit=' + WATCH_UNIT,
+            '--path-property=PathExists=' + str(SOCKET),
+            '--path-property=PartOf=graphical-session.target',
+            '--property=PartOf=graphical-session.target',
+            '--property=Restart=on-failure', '--property=RestartSec=5',
+            '--setenv=XDG_RUNTIME_DIR=' + str(RUNTIME),
+            '--setenv=XDG_STATE_HOME=' + str(STATE.parent),
+            sys.executable, str(Path(__file__).resolve()), 'watch-active',
+        ]
+        return subprocess.run(command, timeout=5, stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def watch(*, active_only=False):
+    with (RUNTIME/'tick-spotify-watch.lock').open('w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        while True:
+            try:
+                remember(request('state', timeout=2))
+            except FileNotFoundError:
+                # A stale socket can still exist while the player is restarting.
+                # Exit only on removal or a path unit would keep launching us.
+                if active_only and not SOCKET.exists():
+                    return
+            except (OSError, ValueError, RuntimeError):
+                pass
+            time.sleep(3)
+
+
 def main():
- parser=argparse.ArgumentParser();parser.add_argument('action',choices=['toggle','watch','state']);args=parser.parse_args()
+ parser=argparse.ArgumentParser();parser.add_argument('action',choices=['toggle','watch','watch-active','state']);args=parser.parse_args()
  try:
-  if args.action=='watch':watch()
+  if args.action=='watch':
+   if not arm_watch():watch()
+  elif args.action=='watch-active':watch(active_only=True)
   else:print(json.dumps(toggle() if args.action=='toggle' else request('state')))
  except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as e:
   message=str(e);print(json.dumps({'error':message}))

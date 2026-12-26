@@ -32,4 +32,39 @@ class Recovery(unittest.TestCase):
    with patch.object(spotify,'request',return_value={'connected':True,'logged_in':True,'status':'stopped'}) as request:
     with self.assertRaisesRegex(RuntimeError,'queue is invalid'):spotify.toggle()
     self.assertEqual(request.call_count,1)
+class Watcher(unittest.TestCase):
+    def test_missing_manager_preserves_direct_watch(self):
+        with patch.object(spotify.sys, 'argv', ['spotify.py', 'watch']), \
+             patch.object(spotify.subprocess, 'run', side_effect=FileNotFoundError()), \
+             patch.object(spotify, 'watch') as watch:
+            self.assertEqual(spotify.main(), 0)
+            watch.assert_called_once_with()
+
+    def test_existing_path_does_not_spawn_another_watcher(self):
+        with patch.object(spotify.sys, 'argv', ['spotify.py', 'watch']), \
+             patch.object(spotify.subprocess, 'run') as run, patch.object(spotify, 'watch') as watch:
+            run.return_value.returncode = 0
+            self.assertEqual(spotify.main(), 0)
+            run.assert_called_once()
+            watch.assert_not_called()
+
+    def test_service_exits_when_socket_is_removed(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(spotify, 'RUNTIME', Path(folder)), \
+             patch.object(spotify, 'SOCKET', Path(folder)/'missing.sock'), \
+             patch.object(spotify, 'request', side_effect=[ConnectionRefusedError(), FileNotFoundError()]), \
+             patch.object(spotify.time, 'sleep') as sleep:
+            spotify.watch(active_only=True)
+            sleep.assert_called_once_with(3)
+
+    def test_paused_snapshot_skips_identical_writes_and_saves_updates(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(spotify, 'STATE', Path(folder)):
+            saved = {'status': 'paused', 'uri': 'spotify:track:abc123', 'position_ms': 20}
+            spotify.remember(saved)
+            with patch.object(spotify.os, 'replace') as replace:
+                spotify.remember(saved)
+                replace.assert_not_called()
+            spotify.remember(dict(saved, position_ms=30))
+            self.assertEqual(json.loads((Path(folder)/'last-track.json').read_text())['position_ms'], 30)
+
+
 if __name__=="__main__":unittest.main()

@@ -92,6 +92,13 @@ def main():
    if describe(Path(target))!=change['installed']:
     raise RuntimeError(f'Integration artifact changed; preserve and resolve it before uninstalling: {target}')
    if change['before']['kind']=='file' and not Path(change['before']['backup']).is_file():raise RuntimeError('Original artifact backup is missing')
+  # Disarm the session watcher before restoring any previous helper at this path.
+  if HOME==Path.home() and str(lib/'spotify.py') in artifacts:
+   import subprocess
+   try:
+    subprocess.run(['systemctl','--user','stop','tick-and-done-spotify.path','tick-and-done-spotify.service'],
+                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+   except FileNotFoundError:pass
   for target,value in restored.items():Path(target).write_text(value)
   for target,change in artifacts.items():restore_artifact(Path(target),change['before'])
   (state/'manifest.json').unlink()
