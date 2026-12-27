@@ -67,6 +67,12 @@ type Tmdb = {
   release_date?: string;
   first_air_date?: string;
 };
+// Share the unchanged SVG elements across rows and background sync renders.
+const dragHandleIcon = <GripVertical className="drag-handle" size={15} />;
+const deleteIcon = <Trash2 size={16} />;
+const trashIcon = <Trash2 size={18} />;
+const completedIcon = <Check size={15} />;
+
 export function Workspace({
   storage = browserStorage,
   initialConfig,
@@ -591,6 +597,10 @@ export function Workspace({
     setTitle("");
     void sync();
   }
+  const [completedOpen, setCompletedOpen] = useState(true);
+  const search = query.toLocaleLowerCase();
+  const active = visible(state, kind);
+  const done = visible(state, kind, "done");
   const items = (
     view === "history"
       ? []
@@ -599,16 +609,14 @@ export function Workspace({
             ...visible(state, "todo", "trash"),
             ...visible(state, "movie", "trash"),
           ]
-        : [...visible(state, kind), ...visible(state, kind, "done")]
+        : [...active, ...done]
   ).filter((i) =>
-    i.title.toLocaleLowerCase().includes(query.toLocaleLowerCase()),
+    !search || i.title.toLocaleLowerCase().includes(search),
   );
-  const [completedOpen, setCompletedOpen] = useState(true);
   const shownItems = items.filter(
     (i) => view === "trash" || !i.done || completedOpen,
   );
-  const active = visible(state, kind).filter((i) => !i.parentId),
-    done = visible(state, kind, "done");
+  const activeCount = active.filter((i) => !i.parentId).length;
   return (
     <div className="tick-shell">
       <header className="tick-topbar">
@@ -828,8 +836,8 @@ export function Workspace({
                 <p>
                   {view === "active"
                     ? kind === "todo"
-                      ? `${active.length} things to do. You’ve got this.`
-                      : `${active.length} stories waiting for you.`
+                      ? `${activeCount} things to do. You’ve got this.`
+                      : `${activeCount} stories waiting for you.`
                     : view === "done"
                       ? `${done.length} ${kind === "todo" ? "things taken care of" : "titles watched"}.`
                       : view === "trash"
@@ -1020,7 +1028,7 @@ export function Workspace({
                       }}
                     >
                       {view === "trash" ? (
-                        <Trash2 size={18} />
+                        trashIcon
                       ) : (
                         <button
                           className="checkbox"
@@ -1029,7 +1037,7 @@ export function Workspace({
                           }
                           onClick={() => void toggle(item)}
                         >
-                          {item.done && <Check size={15} />}
+                          {item.done && completedIcon}
                         </button>
                       )}
                       {item.kind === "movie" && item.poster && (
@@ -1095,9 +1103,9 @@ export function Workspace({
                             aria-label="Move to trash"
                             onClick={() => void remove(item)}
                           >
-                            <Trash2 size={16} />
+                            {deleteIcon}
                           </button>
-                          <GripVertical className="drag-handle" size={15} />
+                          {dragHandleIcon}
                         </>
                       )}
                     </div>
