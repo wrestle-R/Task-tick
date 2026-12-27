@@ -36,11 +36,15 @@ fn load(db: &Connection, account: &str) -> Result<Value, String> {
         Err(e) => Err(e.to_string()),
     }
 }
-fn save(db: &Connection, account: &str, value: &Value) -> Result<(), String> {
-    let current = load(db, account)?;
-    let mut updated = value.clone();
-    updated["_version"] = json!(current["_version"].as_u64().unwrap_or(0) + 1);
-    db.execute("INSERT INTO accounts(id,value) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET value=excluded.value",params![account,updated.to_string()]).map(|_|()).map_err(|e|e.to_string())
+// Both callers hold the database lock and have loaded or checked this version.
+fn save_loaded(db: &Connection, account: &str, state: &mut Value) -> Result<(), String> {
+    state["_version"] = json!(state["_version"].as_u64().unwrap_or(0) + 1);
+    db.execute(
+        "INSERT INTO accounts(id,value) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
+        params![account, state.to_string()],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 #[tauri::command]
 fn get_state(account: String, store: State<Store>) -> Result<Value, String> {
@@ -56,11 +60,12 @@ fn read_active(store: &Store, account: &str) -> Result<Value, String> {
 }
 #[tauri::command]
 fn save_state(account: String, value: Value, store: State<Store>) -> Result<(), String> {
-    write_active(&store, &account, value)?;
-    sidebar_changed();
+    if write_active(&store, &account, value)? {
+        sidebar_changed();
+    }
     Ok(())
 }
-fn write_active(store: &Store, account: &str, value: Value) -> Result<(), String> {
+fn write_active(store: &Store, account: &str, mut value: Value) -> Result<bool, String> {
     let active = store.active.lock().map_err(|e| e.to_string())?;
     if active.as_deref() != Some(account) {
         return Err("Account changed. Reload the list.".into());
@@ -75,7 +80,13 @@ fn write_active(store: &Store, account: &str, value: Value) -> Result<(), String
     if current["_version"].as_u64().unwrap_or(0) != value["_version"].as_u64().unwrap_or(0) {
         return Err("Concurrent update; retry".into());
     }
-    save(&db, &account, &value)
+    // A catch-up sync can return the exact state we already persisted. Keep
+    // first saves and changes to outbox, cursor or history even if items match.
+    if current["_version"].is_u64() && current == value {
+        return Ok(false);
+    }
+    save_loaded(&db, account, &mut value)?;
+    Ok(true)
 }
 trait Notifications {
     fn show(&self, previous: u32, title: &str) -> Result<u32, String>;
@@ -442,9 +453,7 @@ fn ipc(store: &Store, request: Value) -> Result<Value, String> {
         .ok_or("Invalid queue")?
         .push(mutation);
     state["outbox"].as_array_mut().unwrap().extend(extra);
-    save(&db, &account, &state)?;
-    // save() increments the version under this same account and DB lock.
-    state["_version"] = json!(state["_version"].as_u64().unwrap_or(0) + 1);
+    save_loaded(&db, &account, &mut state)?;
     state["_account"] = json!(account);
     Ok(state)
 }
@@ -612,6 +621,67 @@ mod tests {
         assert_eq!(reply, ipc(&store, json!({"action":"state"})).unwrap());
     }
     #[test]
+    fn catch_up_skips_only_identical_committed_state() {
+        let store = store();
+        let account = "account-a";
+        assert!(write_active(&store, account, empty()).unwrap());
+        let original = read_active(&store, account).unwrap();
+        assert_eq!(original["_version"], 1);
+        let writes = store.db.lock().unwrap().total_changes();
+        assert!(!write_active(&store, account, original.clone()).unwrap());
+        assert_eq!(store.db.lock().unwrap().total_changes(), writes);
+        for (key, value) in [
+            ("cursor", json!(42)),
+            ("history", json!([{"id":"history"}])),
+            ("confirmedItems", json!([])),
+            ("outbox", json!([{"id":"pending"}])),
+            ("outbox", json!([])),
+        ] {
+            let mut next = read_active(&store, account).unwrap();
+            let version = next["_version"].as_u64().unwrap();
+            next[key] = value;
+            assert!(write_active(&store, account, next.clone()).unwrap());
+            next["_version"] = json!(version + 1);
+            assert_eq!(read_active(&store, account).unwrap(), next);
+        }
+        assert_eq!(
+            write_active(&store, account, original).unwrap_err(),
+            "Concurrent update; retry"
+        );
+    }
+
+    #[test]
+    fn desktop_retry_keeps_sidebar_edit_and_rejects_inactive_accounts() {
+        let store = store();
+        let account = "account-a";
+        let stale = read_active(&store, account).unwrap();
+        ipc(
+            &store,
+            json!({"action":"add","expectedAccount":account,"kind":"todo","title":"From sidebar"}),
+        )
+        .unwrap();
+        assert_eq!(
+            write_active(&store, account, stale).unwrap_err(),
+            "Concurrent update; retry"
+        );
+        let mut latest = read_active(&store, account).unwrap();
+        assert_eq!(latest["items"][0]["title"], "From sidebar");
+        let pending = latest["outbox"].clone();
+        assert_eq!(pending.as_array().unwrap().len(), 1);
+        *store.active.lock().unwrap() = Some("account-b".into());
+        assert!(write_active(&store, account, latest.clone()).is_err());
+        assert_eq!(read_active(&store, "account-b").unwrap(), empty());
+        *store.active.lock().unwrap() = Some(account.into());
+        latest["items"][0]["title"] = json!("From desktop");
+        assert!(write_active(&store, account, latest).unwrap());
+        let saved = read_active(&store, account).unwrap();
+        assert_eq!(saved["items"][0]["title"], "From desktop");
+        assert_eq!(saved["outbox"], pending);
+        assert_eq!(saved["_version"], 2);
+        assert!(!write_active(&store, account, saved).unwrap());
+    }
+
+    #[test]
     fn stale_storage_reads_and_writes_are_rejected() {
         let store = store();
         assert!(read_active(&store, "account-a").is_ok());
@@ -657,7 +727,7 @@ mod tests {
         child["id"] = json!(uuid::Uuid::new_v4().to_string());
         child["parentId"] = id.clone();
         state["items"].as_array_mut().unwrap().push(child);
-        save(&store.db.lock().unwrap(), "account-a", &state).unwrap();
+        save_loaded(&store.db.lock().unwrap(), "account-a", &mut state).unwrap();
         let result = ipc(
             &store,
             json!({"action":"toggle","expectedAccount":"account-a","kind":"todo","id":id}),
@@ -736,8 +806,8 @@ mod tests {
         let store = store();
         let notifications = RecordedNotifications::default();
         let due = Utc::now() - chrono::Duration::minutes(1);
-        let state = json!({"items":[{"id":"one","title":"First","done":false,"deletedAt":null,"dueAt":due.to_rfc3339()},{"id":"two","title":"Second","done":false,"deletedAt":null,"dueAt":due.to_rfc3339()},{"id":"done","title":"Already done","done":true,"deletedAt":null,"dueAt":due.to_rfc3339()}],"outbox":[],"history":[],"cursor":0});
-        save(&store.db.lock().unwrap(), "account-a", &state).unwrap();
+        let mut state = json!({"items":[{"id":"one","title":"First","done":false,"deletedAt":null,"dueAt":due.to_rfc3339()},{"id":"two","title":"Second","done":false,"deletedAt":null,"dueAt":due.to_rfc3339()},{"id":"done","title":"Already done","done":true,"deletedAt":null,"dueAt":due.to_rfc3339()}],"outbox":[],"history":[],"cursor":0});
+        save_loaded(&store.db.lock().unwrap(), "account-a", &mut state).unwrap();
         notify_due_with(&store, &notifications).unwrap();
         assert!(
             notifications.shown.lock().unwrap().is_empty(),

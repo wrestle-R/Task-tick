@@ -79,17 +79,44 @@ test("paged sync drains mutation batches and independent item/history pages", as
   const item=apply(emptyState(),mutations[0]).items[0];
   const history=[{id:"h1",item,at:new Date().toISOString()},{id:"h2",item,at:new Date().toISOString()}];
   const requests: Parameters<Parameters<typeof collectSyncPages>[0]>[0][]=[];
+  let finalCheckpoint: Awaited<ReturnType<typeof collectSyncPages>> | undefined;
   const result=await collectSyncPages(async request=>{
     requests.push(request);
     if(requests.length===1)return {items:[item],accepted:request.mutations.map(m=>m.id),cursor:1,history:[history[0]],hasMore:true,pullUntil:2,historyHasMore:true,historyAfter:1,historyUntil:2};
     if(requests.length===2)return {items:[],accepted:[],cursor:2,history:[history[1]],hasMore:false,pullUntil:2,historyHasMore:false,historyAfter:2,historyUntil:2};
     return {items:[],accepted:request.mutations.map(m=>m.id),cursor:3,history:[],historyAfter:2};
-  },mutations,0);
+  },mutations,0,async page => { finalCheckpoint = structuredClone(page); });
+  assert.deepEqual(finalCheckpoint, result);
   assert.deepEqual(requests.map(r=>r.mutations.length),[100,0,1]);
   assert.equal(requests[1].pullUntil,2);assert.equal(requests[1].historyUntil,2);
   assert.equal(requests[2].pullUntil,undefined);assert.equal(requests[2].historyUntil,undefined);
   assert.equal(result.accepted.length,101);assert.equal(result.history.length,2);assert.equal(result.cursor,3);
 });
+test("the final checkpoint includes the complete sync result even on an idle pull", async () => {
+  for (const count of [0, 1, 101]) {
+    const pending = Array.from({ length: count }, (_, i) =>
+      createMutation("todo", { title: `Task ${i}` }),
+    );
+    const checkpoints: Awaited<ReturnType<typeof collectSyncPages>>[] = [];
+    const result = await collectSyncPages(
+      async ({ mutations, cursor }) => ({
+        items: [],
+        accepted: mutations.map((m) => m.id),
+        cursor: cursor + mutations.length,
+        history: [],
+      }),
+      pending,
+      0,
+      async (page) => {
+        checkpoints.push(structuredClone(page));
+      },
+    );
+    assert.equal(checkpoints.length, count === 101 ? 2 : 1);
+    assert.deepEqual(checkpoints.at(-1), result);
+    assert.deepEqual(result.accepted, pending.map((m) => m.id));
+  }
+});
+
 test("failed or nonadvancing sync pages preserve the caller's durable queue", async () => {
   const mutation=createMutation("todo",{title:"Keep me"});const state=apply(emptyState(),mutation);const before=JSON.stringify(state);
   let calls=0;

@@ -1,6 +1,6 @@
 "use client";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { collectSyncPages } from "@tick/core";
+import { collectSyncPages, type SyncPage } from "@tick/core";
 import {
   createClient,
   type SupabaseClient,
@@ -139,7 +139,7 @@ export function Workspace({
   }
   const stateRef = useRef(state),
     accountRef = useRef(""),
-    queue = useRef(Promise.resolve()),
+    queue = useRef(Promise.resolve(false)),
     syncLock = useRef(false);
   const syncRequested = useRef(false);
   useEffect(() => {
@@ -239,12 +239,12 @@ export function Workspace({
   const change = useCallback(
     (fn: (s: State) => State) => {
       const account = accountRef.current;
-      if (!account) return Promise.resolve();
+      if (!account) return Promise.resolve(false);
       queue.current = queue.current
         .catch(() => {})
         .then(async () => {
           const work = async () => {
-            if (account !== accountRef.current) return;
+            if (account !== accountRef.current) return false;
             for (let attempt = 0; attempt < 4; attempt++) {
               const latest = await storage.load(account);
               const next = fn(latest);
@@ -254,18 +254,22 @@ export function Workspace({
                   stateRef.current = next;
                   setState(next);
                 }
-                return;
+                return true;
               } catch (e) {
                 if (!String(e).includes("Concurrent update") || attempt === 3)
                   throw e;
               }
             }
+            return false;
           };
-          if (navigator.locks)
-            await navigator.locks.request(`tick:${account}`, work);
-          else await work();
+          return navigator.locks
+            ? navigator.locks.request(`tick:${account}`, work)
+            : work();
         })
-        .catch((e) => setError(`Could not save: ${e.message}`));
+        .catch((e) => {
+          setError(`Could not save: ${e.message}`);
+          return false;
+        });
       return queue.current;
     },
     [storage],
@@ -289,6 +293,16 @@ export function Workspace({
       if (auth.session && auth.session.user.id !== account) return;
       if (!auth.session)
         throw new Error("Sign in again to sync. Your edits are saved here.");
+      const savePage = (page: SyncPage) =>
+        change((s) =>
+          reconcile(
+            { ...s, history: page.history ?? s.history },
+            page.items,
+            page.accepted,
+            page.cursor,
+          ),
+        );
+      let checkpointSaved = false;
       const result = await collectSyncPages(
         async (page) => {
           if (account !== accountRef.current)
@@ -310,25 +324,16 @@ export function Workspace({
         async (page) => {
           if (account !== accountRef.current)
             throw new Error("Account changed during sync.");
-          await change((s) =>
-            reconcile(
-              { ...s, history: page.history },
-              page.items,
-              page.accepted,
-              page.cursor,
-            ),
-          );
+          checkpointSaved = await savePage(page);
         },
       );
       if (account !== accountRef.current) return;
-      await change((s) =>
-        reconcile(
-          { ...s, history: result.history ?? s.history },
-          result.items,
-          result.accepted,
-          result.cursor,
-        ),
-      );
+      // The last checkpoint already contains the complete result. On desktop
+      // avoid another native load/save, but retain the retry after a failed save.
+      if (!desktop || !checkpointSaved) {
+        const saved = await savePage(result);
+        if (desktop && !saved) return;
+      }
       setError("");
     } catch (e) {
       setError(
